@@ -89,7 +89,7 @@ footer b{color:#fff;text-shadow:0 0 12px rgba(255,255,255,.7)}
   </nav>
 
   <header class="hero">
-    <span class="pill"><i></i>Бесплатно · Open source</span>
+    <span class="pill"><i></i>Версия 2.0 · Бесплатно · Open source</span>
     <h1>Пиши словами.<br><span>Получай код.</span></h1>
     <p class="lead">Бесплатный AI-разработчик на базе opencode. Без ключей. Без подписки.</p>
     <div class="cta">
@@ -125,6 +125,12 @@ footer b{color:#fff;text-shadow:0 0 12px rgba(255,255,255,.7)}
       <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg></div><h3>Файлы и подсветка</h3><p>Дерево проекта, просмотр кода с подсветкой, упоминание файла через @.</p></div>
       <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="9" r="2.5"/><path d="M6 8.5v7M18 11.5c0 4-12 1-12 4"/></svg></div><h3>Diff изменений</h3><p>Смотри, что именно изменил агент: цветной diff из git по каждому файлу.</p></div>
       <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/></svg></div><h3>Тёмная тема</h3><p>Чёрный интерфейс с мягким свечением. Есть и светлая тема, если захочется.</p></div>
+      <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></div><h3>Предпросмотр HTML</h3><p>Страница открывается прямо в приложении: размеры ПК, планшета и телефона.</p></div>
+      <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7z"/></svg></div><h3>Скиллы</h3><p>Инструкции SKILL.md, как в Claude Code. Свои или из проекта, вызов через /.</p></div>
+      <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20l4-1 11-11-3-3L5 16z"/></svg></div><h3>Системные промпты</h3><p>Готовые роли, свои роли и память проекта в CLOUD.md.</p></div>
+      <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M6 8.5v7M18 8.5c0 5-6 5-11 8"/></svg></div><h3>GitHub-репозитории</h3><p>Клонируй, получай и отправляй изменения, не выходя из программы.</p></div>
+      <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11a8 8 0 1 1 2.3 5.7M4 4v7h7"/></svg></div><h3>Откат в один клик</h3><p>Перед каждой задачей сохраняется снимок. Не понравилось — верни как было.</p></div>
+      <div class="card"><div class="ic"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg></div><h3>Цвета акцента</h3><p>Тёмная и светлая тема и несколько цветов свечения.</p></div>
     </div>
   </section>
 
@@ -140,7 +146,7 @@ footer b{color:#fff;text-shadow:0 0 12px rgba(255,255,255,.7)}
 
   <section id="install">
     <h2>Установка за минуту.</h2>
-    <p class="sub">Нужны Python 3.10+ и Node.js. Или скачай готовый exe со страницы релизов.</p>
+    <p class="sub">Нужны Python 3.10+, Node.js и git (для GitHub). Или скачай готовый exe со страницы релизов.</p>
     <div class="inst">
       <div class="cmd"><span><em>$</em> npm i -g opencode-ai</span><button onclick="cp(this,'npm i -g opencode-ai')">Копировать</button></div>
       <div class="cmd"><span><em>$</em> pip install pywebview</span><button onclick="cp(this,'pip install pywebview')">Копировать</button></div>
