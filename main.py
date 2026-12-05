@@ -8,14 +8,21 @@ Cloud Code by m3lf1x — бесплатный аналог Claude Code на ба
 
 Ключи и оплата не нужны: автоматически выбирается бесплатная модель opencode.
 """
+import base64
 import codecs
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import shutil
 import subprocess
 import sys
 import threading
+import time
+import urllib.request
+import webbrowser
+import zipfile
 from pathlib import Path
 
 # убираем собственную консоль программы (даже если exe собран без --windowed).
@@ -50,8 +57,18 @@ ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07]*\x07")
 IGNORE = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".idea", ".vscode", ".DS_Store"}
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 WIN = sys.platform == "win32"
-VERSION = "1.1.1"
+VERSION = "2.0.0"
 REPO = "m3lf1x/Cloud-code"
+TOKEN = APP / "github_token"
+MEMO = "CLOUD.md"
+SNAP_FILE = 5_000_000
+SECRET = re.compile(r"(^|/)(\.env(\.(?!example|sample)[\w.-]+)?|id_rsa|id_ed25519|[^/]*\.(pem|key|p12)|credentials\.json|github_token)$", re.I)
+STARTER = [
+    ("review", "Ревью кода без правок", "Проверь код: баги, безопасность, читаемость. Ничего не меняй. Дай список замечаний по важности: файл, строка, что не так, как исправить."),
+    ("frontend", "Красивый адаптивный интерфейс", "Сначала выбери палитру, шрифты и сетку и держись их. Проверь вид на телефоне (360px). Добавь состояния наведения, фокуса, загрузки и пустого списка. Не используй шаблонные фиолетовые градиенты."),
+    ("debug", "Поиск причины бага", "Не чини наугад. 1) Воспроизведи проблему. 2) Найди причину и объясни её. 3) Сделай минимальную правку. 4) Проверь, что баг исчез и ничего не сломалось."),
+    ("commit", "Сообщение коммита по изменениям", "Посмотри git diff и предложи короткое сообщение коммита: строка до 60 символов и при необходимости пункты ниже. Сам не коммить."),
+]
 
 
 def _dlg(kind):  # совместимо с разными версиями pywebview
@@ -124,6 +141,8 @@ class Api:
         self.proc = None
         self.oc = find_oc()
         self.git_bin = shutil.which("git")
+        self.running = self.cancel = False
+        self._starter_skills()
 
     # ---------- утилиты ----------
     def _js(self, fn, *args):
@@ -238,7 +257,6 @@ class Api:
     # ---------- обновления, папка, экспорт ----------
     def check_update(self):
         try:
-            import urllib.request
             req = urllib.request.Request(f"https://api.github.com/repos/{REPO}/releases/latest",
                                          headers={"User-Agent": "CloudCode"})
             d = json.loads(urllib.request.urlopen(req, timeout=6).read().decode("utf-8"))
@@ -252,7 +270,6 @@ class Api:
 
     def open_url(self, url):
         if str(url).startswith("https://github.com/"):
-            import webbrowser
             webbrowser.open(url)
 
     def open_folder(self):
@@ -306,17 +323,370 @@ class Api:
                 return True
         return False
 
+    # ---------- настройки промптов ----------
+    def _system(self, cwd, style, skills, prompt):
+        parts = []
+        if style.strip():
+            parts.append("Роль и правила работы:\n" + style.strip())
+        mine = str(self.cfg.get("instructions", "")).strip()
+        if mine:
+            parts.append("Постоянные инструкции пользователя:\n" + mine)
+        memo = Path(cwd) / MEMO
+        if memo.is_file():
+            parts.append(f"Память проекта ({MEMO}):\n" + memo.read_text(encoding="utf-8", errors="replace")[:8000])
+        found = {s["id"]: s for s in self.skills()}
+        used = [i for i in skills if i in found]
+        for i in used:
+            parts.append(f"Скилл «{found[i]['name']}» — следуй этой инструкции:\n{found[i]['body'][:12000]}")
+        rest = [s for s in found.values() if s["scope"] == "project" and s["id"] not in used]
+        if rest:
+            parts.append("Скиллы проекта. Если задача подходит под описание, сначала прочитай файл скилла:\n"
+                         + "\n".join(f"- {s['name']}: {s['description']} ({s['path']})" for s in rest))
+        if not parts:
+            return prompt
+        return "\n\n".join(parts) + "\n\n=== Запрос ===\n" + prompt
+
+    # ---------- скиллы (формат SKILL.md, как в Claude Code) ----------
+    def _skill_dirs(self):
+        cwd = Path(self.cwd)
+        return [("project", cwd / ".cloudcode" / "skills"), ("project", cwd / ".claude" / "skills"),
+                ("global", APP / "skills")]
+
+    def skills(self):
+        res, seen = [], set()
+        for scope, base in self._skill_dirs():
+            if not base.is_dir():
+                continue
+            for f in sorted(base.glob("*/SKILL.md")):
+                name = f.parent.name
+                if name in seen:
+                    continue
+                try:
+                    text = f.read_text(encoding="utf-8-sig", errors="replace").replace("\r\n", "\n")
+                except OSError:
+                    continue
+                seen.add(name)
+                meta, body = {}, text
+                m = re.match(r"---\n(.*?)\n---\n?(.*)", text, re.S)
+                if m:
+                    body = m.group(2)
+                    for line in m.group(1).splitlines():
+                        k, sep, v = line.partition(":")
+                        if sep:
+                            meta[k.strip()] = v.strip().strip("\"'")
+                res.append({"id": name, "name": name, "description": meta.get("description", ""),
+                            "body": body.strip(), "scope": scope, "path": str(f).replace("\\", "/")})
+        return res
+
+    def skill_save(self, name, description, body, scope):
+        name = re.sub(r"[^\w-]+", "-", str(name).strip().lower()).strip("-")[:40]
+        if not name or not str(body).strip():
+            return {"ok": False, "message": "Нужны название и текст скилла"}
+        try:
+            old = next((s for s in self.skills() if s["id"] == name and s["scope"] == scope), None)
+            if old:
+                f = Path(old["path"])
+            else:
+                base = Path(self.cwd) / ".cloudcode" / "skills" if scope == "project" else APP / "skills"
+                f = base / name / "SKILL.md"
+            f.parent.mkdir(parents=True, exist_ok=True)
+            desc = " ".join(str(description).split())
+            f.write_text(f"---\nname: {name}\ndescription: {desc}\n---\n\n{str(body).strip()}\n", encoding="utf-8")
+            return {"ok": True, "id": name}
+        except OSError as e:
+            return {"ok": False, "message": str(e)}
+
+    def skill_delete(self, name):
+        s = next((s for s in self.skills() if s["id"] == name), None)
+        if not s:
+            return False
+        f = Path(s["path"])
+        f.unlink()
+        try:
+            f.parent.rmdir()  # только если в папке скилла больше ничего нет
+        except OSError:
+            pass
+        return True
+
+    def _starter_skills(self):
+        mark = APP / "skills"
+        if mark.exists():
+            return
+        for name, desc, body in STARTER:
+            self.skill_save(name, desc, body, "global")
+
+    # ---------- GitHub ----------
+    def _token(self):
+        try:
+            return TOKEN.read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
+
+    def _gh_api(self, path, token=None):
+        req = urllib.request.Request("https://api.github.com" + path, headers={
+            "User-Agent": "CloudCode", "Accept": "application/vnd.github+json",
+            "Authorization": "Bearer " + (token or self._token())})
+        return json.loads(urllib.request.urlopen(req, timeout=12).read().decode("utf-8"))
+
+    def _git(self, args, cwd=None, timeout=180):
+        """git с токеном через переменные окружения: он не попадает в .git/config и в список процессов."""
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        t = self._token()
+        if t:
+            auth = base64.b64encode(f"x-access-token:{t}".encode()).decode()
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="http.https://github.com/.extraheader",
+                       GIT_CONFIG_VALUE_0="AUTHORIZATION: basic " + auth)
+        try:
+            r = subprocess.run([self.git_bin, *args], cwd=cwd or self.cwd, capture_output=True, timeout=timeout, env=env,
+                               stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace",
+                               creationflags=NOWIN, startupinfo=_si())
+            return r.returncode, ANSI.sub("", (r.stdout or "") + (r.stderr or "")).strip()
+        except Exception as e:
+            return 1, str(e)
+
+    def gh_status(self):
+        branch = remote = ""
+        if self.git_bin:
+            c, o = self._git(["rev-parse", "--abbrev-ref", "HEAD"], timeout=10)
+            branch = o if c == 0 else ""
+            c, o = self._git(["remote", "get-url", "origin"], timeout=10)
+            remote = re.sub(r"//[^/@]+@", "//", o) if c == 0 else ""
+        return {"git": bool(self.git_bin), "login": self.cfg.get("gh_login", "") if self._token() else "",
+                "branch": branch, "remote": remote}
+
+    def gh_login(self, token):
+        token = str(token).strip()
+        try:
+            login = self._gh_api("/user", token)["login"]
+            TOKEN.write_text(token, encoding="utf-8")
+            os.chmod(TOKEN, 0o600)
+        except Exception as e:
+            return {"ok": False, "message": f"Не удалось войти: {e}"}
+        self.set_cfg("gh_login", login)
+        return {"ok": True, "login": login}
+
+    def gh_logout(self):
+        TOKEN.unlink(missing_ok=True)
+        self.set_cfg("gh_login", "")
+
+    def gh_repos(self):
+        try:
+            d = self._gh_api("/user/repos?per_page=100&sort=updated")
+            return {"ok": True, "items": [{"name": r["full_name"], "private": r["private"],
+                                           "description": r.get("description") or ""} for r in d]}
+        except Exception as e:
+            return {"ok": False, "message": str(e)}
+
+    def gh_clone(self, repo):
+        if not self.git_bin:
+            return {"ok": False, "message": "Установи git: https://git-scm.com"}
+        if self.running:
+            return {"ok": False, "message": "Дождись ответа агента"}
+        m = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)?([\w.-]+)/([\w.-]+?)(?:\.git)?/?", str(repo).strip())
+        if not m or m.group(2) in (".", ".."):
+            return {"ok": False, "message": "Укажи репозиторий как owner/name или ссылку github.com"}
+        res = self.window.create_file_dialog(_dlg("FOLDER"), directory=str(Path.home()))
+        if not res:
+            return {"ok": False, "message": ""}
+        dest = Path(res[0]) / m.group(2)
+        if dest.exists() and any(dest.iterdir()):
+            return {"ok": False, "message": f"Папка {dest} уже существует и не пустая"}
+        code, out = self._git(["clone", "--", f"https://github.com/{m.group(1)}/{m.group(2)}.git", str(dest)],
+                              cwd=res[0], timeout=600)
+        if code:
+            return {"ok": False, "message": out[-600:]}
+        self.cwd = str(dest)
+        self.set_cfg("cwd", self.cwd)
+        return {"ok": True, "cwd": self.cwd}
+
+    def gh_pull(self):
+        code, out = self._git(["pull", "--ff-only"])
+        return {"ok": code == 0, "message": out[-600:] or "Готово"}
+
+    def gh_push(self, message):
+        message = str(message).strip()
+        if not message:
+            return {"ok": False, "message": "Напиши сообщение коммита"}
+        code, out = self._git(["status", "--porcelain", "-z", "--untracked-files=all"])
+        if code:
+            return {"ok": False, "message": out[-600:]}
+        bad = [x[3:] for x in out.split("\0") if len(x) > 3 and x[:2].strip() != "D" and SECRET.search(x[3:])]
+        if bad:
+            return {"ok": False, "message": "Остановлено: похоже на секреты — " + ", ".join(bad[:5]) + ". Добавь их в .gitignore."}
+        if out:
+            for args in (["add", "-A"], ["commit", "-m", message]):
+                code, o = self._git(args)
+                if code:
+                    return {"ok": False, "message": o[-600:]}
+        code, out = self._git(["push", "-u", "origin", "HEAD"])
+        return {"ok": code == 0, "message": out[-600:] or "Отправлено"}
+
+    # ---------- снимки проекта (откат изменений агента) ----------
+    def _walk(self, root):
+        root = Path(root).resolve()
+        if root == Path.home().resolve() or root == Path(root.anchor):
+            raise ValueError("домашняя папка и корень диска не сохраняются, выбери папку проекта")
+        files, total = {}, 0
+        for base, dirs, names in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in IGNORE and not os.path.islink(os.path.join(base, d))]
+            for n in names:
+                p = Path(base) / n
+                if n in IGNORE or p.is_symlink() or not p.is_file():
+                    continue
+                size = p.stat().st_size
+                files[p.relative_to(root).as_posix()] = size
+                total += size if size <= SNAP_FILE else 0
+                if len(files) > 3000 or total > 60_000_000:
+                    raise ValueError("проект слишком большой для снимка")
+        return files
+
+    def _snap_dir(self, cwd):
+        d = APP / "snapshots" / hashlib.sha1(str(Path(cwd).resolve()).encode()).hexdigest()[:16]
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _snapshot(self, cwd, label, keep=""):
+        files = self._walk(cwd)
+        sid = str(time.time_ns())
+        d = self._snap_dir(cwd)
+        with zipfile.ZipFile(d / (sid + ".zip"), "w", zipfile.ZIP_DEFLATED) as z:
+            for rel, size in files.items():
+                if size <= SNAP_FILE:
+                    z.write(Path(cwd) / rel, "f/" + rel)
+            z.writestr("meta.json", json.dumps({"label": label[:80], "ts": time.time(), "files": list(files)}))
+        for old in sorted(d.glob("*.zip"))[:-20]:
+            if old.stem != keep:
+                old.unlink()
+        return sid
+
+    def _diff_snap(self, cwd, sid):
+        """что изменилось в проекте после снимка"""
+        now = self._walk(cwd)
+        with zipfile.ZipFile(self._snap_dir(cwd) / (sid + ".zip")) as z:
+            before = set(json.loads(z.read("meta.json"))["files"])
+            saved = set(z.namelist())
+            res = [{"status": "A", "path": r} for r in now if r not in before]
+            for r in sorted(before):
+                if "f/" + r not in saved:
+                    continue
+                if r not in now:
+                    res.append({"status": "D", "path": r})
+                elif (Path(cwd) / r).read_bytes() != z.read("f/" + r):
+                    res.append({"status": "M", "path": r})
+        return res
+
+    def snapshots(self):
+        res = []
+        for f in sorted(self._snap_dir(self.cwd).glob("*.zip"), reverse=True):
+            try:
+                with zipfile.ZipFile(f) as z:
+                    m = json.loads(z.read("meta.json"))
+                res.append({"id": f.stem, "label": m["label"], "ts": m["ts"]})
+            except Exception:
+                pass
+        return res
+
+    def snapshot_changes(self, sid):
+        try:
+            return {"ok": True, "items": self._diff_snap(self.cwd, str(int(sid)))}
+        except Exception as e:
+            return {"ok": False, "message": str(e)}
+
+    def restore(self, sid):
+        if self.running:
+            return {"ok": False, "message": "Дождись ответа агента"}
+        try:
+            sid, cwd = str(int(sid)), self.cwd
+            changes = self._diff_snap(cwd, sid)
+            self._snapshot(cwd, "Перед откатом", keep=sid)  # откат тоже можно отменить
+            with zipfile.ZipFile(self._snap_dir(cwd) / (sid + ".zip")) as z:
+                for c in changes:
+                    p = self._safe(c["path"])
+                    if c["status"] == "A":
+                        p.unlink(missing_ok=True)
+                    else:
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_bytes(z.read("f/" + c["path"]))
+            return {"ok": True, "count": len(changes)}
+        except Exception as e:
+            return {"ok": False, "message": str(e)}
+
+    # ---------- предпросмотр HTML ----------
+    def preview_file(self, rel):
+        """HTML-файл проекта, в который встроены локальные CSS, JS и картинки"""
+        try:
+            page = self._safe(rel)
+            if page.stat().st_size > 2_000_000:
+                return {"ok": False, "message": "Файл слишком большой"}
+            html = page.read_text(encoding="utf-8", errors="replace")
+            root = Path(self.cwd).resolve()
+
+            def local(url):
+                url = url.split("?")[0].split("#")[0]
+                if not url or re.match(r"(?:[a-z]+:|//)", url, re.I):
+                    return None
+                p = (root / url.lstrip("/") if url.startswith("/") else page.parent / url).resolve()
+                if root in p.parents and p.is_file() and p.stat().st_size <= 3_000_000:
+                    return p
+                return None
+
+            def css(m):
+                href = re.search(r"""href\s*=\s*["']([^"']+)""", m.group(0), re.I)
+                p = href and re.search(r"stylesheet", m.group(0), re.I) and local(href.group(1))
+                return "<style>" + p.read_text(encoding="utf-8", errors="replace") + "</style>" if p else m.group(0)
+
+            def js(m):
+                p = local(m.group(2))
+                if not p:
+                    return m.group(0)
+                data = base64.b64encode(p.read_bytes()).decode()
+                attrs = m.group(1) + m.group(3)
+                return f'<script{attrs} src="data:text/javascript;charset=utf-8;base64,{data}"></script>'
+
+            def img(m):
+                p = local(m.group(2))
+                if not p:
+                    return m.group(0)
+                kind = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+                return f"{m.group(1)}data:{kind};base64,{base64.b64encode(p.read_bytes()).decode()}{m.group(3)}"
+
+            html = re.sub(r"<link\b[^>]*>", css, html, flags=re.I)
+            html = re.sub(r"""<script\b([^>]*?)\ssrc\s*=\s*["']([^"']+)["']([^>]*)>\s*</script>""", js, html, flags=re.I)
+            html = re.sub(r"""(<img\b[^>]*?\ssrc\s*=\s*["'])([^"']+)(["'])""", img, html, flags=re.I)
+            return {"ok": True, "html": html}
+        except Exception as e:
+            return {"ok": False, "message": str(e)}
+
+    def open_preview(self, html):
+        f = APP / "preview.html"
+        f.write_text(html, encoding="utf-8")
+        webbrowser.open(f.as_uri())
+
+    def platform(self):
+        return sys.platform
+
     # ---------- запуск opencode ----------
-    def send(self, prompt, model="", cont=False, context="", agent=""):
-        if not self.oc:
-            self._js("onError", "opencode не найден. Установи: npm i -g opencode-ai")
+    def send(self, prompt, model="", cont=False, context="", agent="", style="", skills=None):
+        if not self.oc or self.running:
+            self._js("onError", "Агент уже работает" if self.oc else "opencode не найден. Установи: npm i -g opencode-ai")
             self._js("onDone", 1)
             return
-        threading.Thread(target=self._worker, args=(prompt, model, cont, context, agent), daemon=True).start()
+        self.running, self.cancel = True, False
+        threading.Thread(target=self._worker, args=(prompt, model, context, agent, style, skills or []), daemon=True).start()
 
-    def _worker(self, prompt, model, cont, context, agent=""):
+    def _worker(self, prompt, model, context, agent, style, skills):
+        cwd, snap, label = self.cwd, None, " ".join(prompt.split())
+        if agent != "plan":
+            try:
+                snap = self._snapshot(cwd, label)
+            except Exception as e:
+                self._js("onNotice", f"Снимок не создан, откат для этого запроса недоступен: {e}")
         if context:
             prompt = f"{context}\n\nНовое сообщение пользователя:\n{prompt}"
+        try:
+            prompt = self._system(cwd, style, skills, prompt)
+        except Exception as e:
+            self._js("onError", f"Не удалось добавить промпты и скиллы: {e}")
         # переносы строк в аргументах ломаются (cmd.exe режет по первому Enter),
         # поэтому весь текст запроса и контекст идут через stdin, а в аргументе — короткая строка
         cmd = [self.oc, "run"]
@@ -327,8 +697,10 @@ class Api:
         cmd.append("Выполни запрос пользователя. Полный текст запроса (с переносами строк) передан ниже.")
         rc = 1
         try:
+            if self.cancel:
+                return
             self.proc = subprocess.Popen(
-                cmd, cwd=self.cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 stdin=subprocess.PIPE, env={**os.environ, "NO_COLOR": "1", "TERM": "dumb"},
                 creationflags=NOWIN, startupinfo=_si())
             try:
@@ -348,9 +720,18 @@ class Api:
         except Exception as e:
             self._js("onError", str(e))
         finally:
+            if snap:
+                try:
+                    changes = self._diff_snap(cwd, snap)
+                    if changes:
+                        self._js("onChanged", changes)
+                except Exception:
+                    pass
+            self.running = False
             self._js("onDone", rc)
 
     def stop(self):
+        self.cancel = True
         p = self.proc
         if p and p.poll() is None:
             if WIN:
@@ -498,12 +879,42 @@ ul.tree{list-style:none;margin:0;padding-left:14px}ul.tree.root{padding-left:0}
 .slash .it.on,.slash .it:hover{background:var(--panel2)}
 .banner.info{background:var(--accsoft);border-color:var(--line);color:var(--txt);display:flex;align-items:center;justify-content:space-between;gap:12px}
 @media(max-width:820px){.app{grid-template-columns:1fr}.sb{display:none}.sug{grid-template-columns:1fr}.model{width:150px}.welcome h1{font-size:30px}}
+:root{--glow:#ffffff30}
+[data-accent=mint]{--acc:#5ee6b0;--glow:#5ee6b055}[data-accent=blue]{--acc:#6fb4ff;--glow:#6fb4ff55}[data-accent=amber]{--acc:#ffbe55;--glow:#ffbe5555}[data-accent=rose]{--acc:#ff7d9c;--glow:#ff7d9c55}
+[data-accent] .send:not(.stop){background:var(--acc);color:#000;box-shadow:0 0 18px var(--glow)}
+[data-accent] .logo,[data-accent] .welcome .spark{color:var(--acc)}[data-accent] .logo{border-color:var(--acc)}
+[data-accent] .tab.on,[data-accent] .chat.on{box-shadow:inset 0 -2px 0 var(--acc)}[data-accent] .box:focus-within{border-color:var(--acc)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+.tools{display:grid;grid-template-columns:1fr 1fr;gap:6px}.tools button{font-size:12px;justify-content:flex-start}
+.chips{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+.chips select,.chips button{font-size:11.5px;background:var(--panel2);border:1px solid var(--line);border-radius:20px;padding:3px 10px;color:var(--txt);max-width:230px}
+.chips select{cursor:pointer}.chips .sk{border-color:var(--acc)}
+.work{flex:1;display:flex;min-height:0;min-width:0}.work>.col{flex:1;display:flex;flex-direction:column;min-width:0;min-height:0}
+.pv{width:48%;display:flex;flex-direction:column;border-left:1px solid var(--line);background:var(--bg2);min-width:0}
+.pv.full{position:fixed;inset:0;width:auto;z-index:30;border:0}
+.pvh{display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--line);font-size:12px;flex-wrap:wrap}
+.pvh button{font-size:11.5px;padding:3px 9px}.pvh button.on{border-color:var(--acc)}.pvh .n{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dim);min-width:60px}
+.pvb{flex:1;min-height:0;display:flex;justify-content:center;overflow:auto;padding:10px}
+.pvb iframe{height:100%;width:100%;max-width:100%;flex:none;border:1px solid var(--line);border-radius:10px;background:#fff}
+.ov{position:fixed;inset:0;background:#000a;display:grid;place-items:center;z-index:40;padding:18px;backdrop-filter:blur(4px)}
+.md{width:min(680px,100%);max-height:86vh;display:flex;flex-direction:column;background:var(--panel);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow);animation:in .2s ease}
+.mdh{display:flex;justify-content:space-between;align-items:center;padding:13px 18px;border-bottom:1px solid var(--line);font-weight:700}
+.mdb{padding:16px 18px;overflow:auto;display:flex;flex-direction:column;gap:10px}
+.mdb input,.mdb textarea,.mdb select{width:100%;background:var(--bg2);border:1px solid var(--line);border-radius:9px;padding:8px 11px;outline:none;color:var(--txt)}
+.mdb textarea{min-height:110px;max-height:40vh;resize:vertical}.mdb label{font-size:11px;color:var(--dim);margin-bottom:-6px}
+.it2{display:flex;gap:10px;align-items:center;border:1px solid var(--line);border-radius:11px;padding:9px 12px;background:var(--panel2)}
+.it2 .g{flex:1;min-width:0}.it2 b{display:block;font-size:13px}.it2 span{display:block;font-size:11.5px;color:var(--dim);overflow-wrap:anywhere}.it2 button{font-size:11.5px}
+.rowb{display:flex;gap:8px;flex-wrap:wrap}.muted{font-size:11.5px;color:var(--dim)}
+.changes{margin-top:10px;border:1px solid var(--line);border-radius:12px;padding:9px 12px;background:var(--panel);font-size:12px}
+.changes div{display:flex;gap:8px;align-items:center;padding:2px 0}.changes button{font-size:11px;padding:1px 8px}
+@media(max-width:1100px){.pv{position:fixed;inset:0;width:auto;z-index:30}}
 </style></head><body>
 <div class="app" id="app">
 <aside class="sb">
   <div class="brand"><div class="logo"><i data-i="cloud" data-s="22"></i></div><div><div class="bn">cloud code</div><div class="by">by <b>m3lf1x</b></div></div></div>
   <button class="newchat" onclick="newChat()"><span><i data-i="plus" data-s="15"></i>Новый чат</span><kbd id="k1">Ctrl K</kbd></button>
   <input class="search" id="q" placeholder="Поиск по чатам…" oninput="renderChats()">
+  <div class="tools"><button onclick="githubUI()"><i data-i="ext" data-s="13"></i>GitHub</button><button onclick="skillsUI()"><i data-i="bolt" data-s="13"></i>Скиллы</button><button onclick="promptsUI()"><i data-i="pen" data-s="13"></i>Промпты</button><button onclick="historyUI()"><i data-i="refresh" data-s="13"></i>Откат</button></div>
   <div class="lbl">ЧАТЫ</div>
   <div class="chats" id="chats"></div>
   <div class="proj"><div class="h">ПРОЕКТ</div><div class="p" id="cwd">…</div><div style="display:flex;gap:6px"><button onclick="chooseFolder()" style="flex:1;font-size:12px">Выбрать папку<i data-i="ext" data-s="13"></i></button><button onclick="api().open_folder()" title="Открыть папку проекта" style="padding:6px 9px"><i data-i="folder" data-s="14"></i></button></div></div>
@@ -524,9 +935,11 @@ ul.tree{list-style:none;margin:0;padding-left:14px}ul.tree.root{padding-left:0}
     <datalist id="ml"></datalist>
     <button class="ib" onclick="loadModels()" title="Обновить список моделей"><i data-i="refresh" data-s="16"></i></button>
     <button class="ib" onclick="exportChat()" title="Экспорт чата в .md"><i data-i="download" data-s="16"></i></button>
+    <button class="ib" onclick="accent()" title="Цвет акцента"><i data-i="spark" data-s="16"></i></button>
     <button class="ib" onclick="theme()" title="Тема" id="th"></button>
   </header>
 
+  <div class="work"><div class="col">
   <section class="view" id="v-chat">
     <div class="scroll" id="sc"><div class="wrap">
       <div id="banner"></div>
@@ -546,6 +959,7 @@ ul.tree{list-style:none;margin:0;padding-left:14px}ul.tree.root{padding-left:0}
     <div class="comp"><div class="wrap">
       <div class="box">
         <div id="slash" class="slash hidden"></div>
+        <div class="chips" id="chips"></div>
         <textarea id="inp" rows="2" placeholder="Что сделать в проекте?  Можно упомянуть файл через вкладку «Файлы»…"></textarea>
         <div class="cb2"><span style="display:flex;align-items:center;gap:12px;min-width:0"><button class="mode" id="mode" onclick="toggleMode()"></button><span class="hint" id="hint"></span></span>
         <button class="send" id="btn" onclick="act()"></button></div>
@@ -563,6 +977,14 @@ ul.tree{list-style:none;margin:0;padding-left:14px}ul.tree.root{padding-left:0}
     <div class="side" id="gl"></div>
     <div class="view-r" id="dv"><div class="empty">Выбери файл слева, чтобы увидеть изменения</div></div>
   </div></section>
+  </div>
+  <aside class="pv hidden" id="pv"><div class="pvh"><span class="n" id="pvn"></span>
+    <button class="pvw on" onclick="pvWidth('',this)">ПК</button><button class="pvw" onclick="pvWidth('768px',this)">Планшет</button><button class="pvw" onclick="pvWidth('390px',this)">Телефон</button>
+    <button id="pvjs" onclick="PV.js=!PV.js;drawPreview()" title="Выполнять скрипты страницы. Включай только для кода, которому доверяешь">JS</button>
+    <button onclick="drawPreview()" title="Перезагрузить">↻</button><button onclick="api().open_preview(PV.html)">В браузере</button>
+    <button onclick="$('pv').classList.toggle('full')" title="На весь экран">⛶</button><button onclick="$('pv').classList.add('hidden')" aria-label="Закрыть">×</button></div>
+    <div class="pvb" id="pvb"></div></aside>
+  </div>
 </main>
 </div>
 <script>
@@ -622,7 +1044,7 @@ function inl(s){
   s=esc(s);const cs=[];
   s=s.replace(/`([^`\n]+)`/g,(m,c)=>{cs.push(c);return "\u0000"+(cs.length-1)+"\u0000"});
   s=s.replace(/\*\*([^*\n]+)\*\*/g,"<b>$1</b>").replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g,"$1<i>$2</i>")
-   .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g,'<a href="$2" target="_blank">$1</a>');
+   .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g,(m,t,u)=>'<a href="'+u.replace(/"/g,"%22")+'" target="_blank">'+t+'</a>');
   return s.replace(/\u0000(\d+)\u0000/g,(m,i)=>"<code>"+cs[i]+"</code>");
 }
 function blk(t){
@@ -644,7 +1066,7 @@ function md(src){
   return src.split("```").map((p,i)=>{
     if(i%2){
       const nl=p.indexOf("\n"),lang=nl>=0?p.slice(0,nl).trim():"",code=(nl>=0?p.slice(nl+1):p).replace(/\n$/,"");
-      return '<div class="cbk"><div class="hd"><span>'+esc(lang||"код")+'</span><button onclick="copyCode(this)">копировать</button></div><pre><code>'+hl(code,lang)+'</code></pre></div>';
+      return '<div class="cbk"><div class="hd"><span style="flex:1">'+esc(lang||"код")+'</span>'+(isHtml(lang,code)?'<button onclick="previewCode(this)">предпросмотр</button> ':'')+'<button onclick="copyCode(this)">копировать</button></div><pre><code>'+hl(code,lang)+'</code></pre></div>';
     }
     return blk(p);
   }).join("");
@@ -677,6 +1099,7 @@ function msgEl(m,i){
   d.innerHTML='<div class="av">'+(u?"Я":ic("spark",15))+'</div><div class="mb"><div class="who">'+(u?"Вы":"Cloud Code")+(m.sec?'<span>· '+m.sec+' с</span>':'')+(u?"":'<button class="cb" onclick="copyMsg(this,'+i+')">копировать</button>')+(lastA?'<button class="cb" onclick="regen()">повторить</button>':'')+'</div><div class="tx"></div></div>';
   const tx=d.querySelector(".tx");
   if(u)tx.textContent=m.text;else tx.innerHTML=md(m.text);
+  if(m.changes||m.notice)d.querySelector(".mb").append(changesEl(m));
   return d;
 }
 function renderMsgs(){
@@ -718,16 +1141,16 @@ const CMDS=[
 let SL=[],SI=0;
 function slashDraw(){
   const p=$("slash");
-  p.innerHTML=SL.map((c,i)=>'<div class="it'+(i===SI?" on":"")+'" onmousedown="pick('+i+')"><b>'+c[0]+'</b><span>'+esc(c[1])+'</span></div>').join("");
+  p.innerHTML=SL.map((c,i)=>'<div class="it'+(i===SI?" on":"")+'" onmousedown="pick('+i+')"><b>'+esc(c[0])+'</b><span>'+esc(c[1])+'</span></div>').join("");
 }
 function slash(){
   const v=$("inp").value,p=$("slash");
   if(!v.startsWith("/")||/\s/.test(v)){p.classList.add("hidden");SL=[];return}
-  SL=CMDS.filter(c=>c[0].startsWith(v.toLowerCase()));SI=0;
+  SL=CMDS.concat(SKILLS.map(s=>["/"+s.name,s.description,null,s.id])).filter(c=>c[0].toLowerCase().startsWith(v.toLowerCase()));SI=0;
   if(!SL.length){p.classList.add("hidden");return}
   p.classList.remove("hidden");slashDraw();
 }
-function pick(i){const c=SL[i];if(!c)return;$("inp").value=c[2];$("slash").classList.add("hidden");SL=[];grow();$("inp").focus()}
+function pick(i){const c=SL[i];if(!c)return;if(c[3]){if(!S.active.includes(c[3]))toggleSkill(c[3]);$("inp").value=""}else $("inp").value=c[2];$("slash").classList.add("hidden");SL=[];grow();$("inp").focus()}
 
 /* ---------- отправка и поток ---------- */
 function ctxOf(c){
@@ -751,7 +1174,7 @@ function send(){
   const am={role:"assistant",text:""};c.msgs.push(am);c.ts=Date.now();
   $("inp").value="";grow();S.stopped=false;
   S.stream={c,am,body:null};setBusy(true);renderChats();renderMsgs();save();
-  api().send(t,$("model").value,cont,ctx,S.mode==="plan"?"plan":"");
+  api().send(t,$("model").value,cont,ctx,S.mode==="plan"?"plan":"",styleText(),S.active);
 }
 function paint(){
   const s=S.stream;if(!s||!s.body)return;
@@ -784,7 +1207,7 @@ $("inp").addEventListener("keydown",e=>{
   if(e.key==="Enter"&&!e.shiftKey&&!e.isComposing){e.preventDefault();send()}
 });
 document.addEventListener("keydown",e=>{
-  if(e.key==="Escape")stop();
+  if(e.key==="Escape"){if($("ov"))closeModal();else stop()}
   if(e.ctrlKey||e.metaKey){
     if(e.key==="k"){e.preventDefault();newChat()}
     if(e.key==="b"){e.preventDefault();toggleSb()}
@@ -805,8 +1228,8 @@ function tab(n){
 }
 function setCwd(p){$("cwd").textContent=p;$("pn").textContent=p.split(/[\\/]/).filter(Boolean).pop()||p}
 async function chooseFolder(){
-  const p=await api().choose_folder();setCwd(p);S.last=null;
-  $("tree").innerHTML="";$("fv").innerHTML='<div class="empty">Выбери файл слева</div>';
+  if(S.busy){toast("Дождись ответа агента");return}
+  const p=await api().choose_folder();projectChanged(p);
   if(!$("v-files").classList.contains("hidden"))loadTree("",$("tree"));
   if(!$("v-diff").classList.contains("hidden"))loadGit();
 }
@@ -842,7 +1265,7 @@ async function openFile(rel){
   const r=await api().read_file(rel),v=$("fv");
   if(!r.ok){v.innerHTML='<div class="empty">'+esc(r.message)+'</div>';return}
   const lang=(rel.split(".").pop()||"");
-  v.innerHTML='<div class="fh"><span style="flex:1">'+esc(rel)+' · '+(r.size/1024).toFixed(1)+' КБ</span><button onclick="mention(\''+rel.replace(/\\/g,"\\\\").replace(/'/g,"\\'")+'\')">'+ic("at",14)+'Упомянуть в чате</button></div>';
+  v.innerHTML='<div class="fh"><span style="flex:1">'+esc(rel)+' · '+(r.size/1024).toFixed(1)+' КБ</span><button onclick="mention(\''+rel.replace(/\\/g,"\\\\").replace(/'/g,"\\'")+'\')">'+ic("at",14)+'Упомянуть в чате</button>'+(/\.(html?|svg)$/i.test(rel)?btn("Предпросмотр","previewFile(this.dataset.id)",rel):'')+'</div>';
   if(r.note){v.insertAdjacentHTML("beforeend",'<div class="empty">'+esc(r.note)+'</div>');return}
   const n=r.text.split("\n").length;
   const d=document.createElement("div");d.className="fb";
@@ -870,6 +1293,137 @@ async function loadGit(){
   });
 }
 
+/* ================= 2.0 ================= */
+const attr=s=>esc(String(s)).replace(/"/g,"&quot;").replace(/'/g,"&#39;");
+const STYLES=[
+["std","Обычный",""],
+["dev","Аккуратный разработчик","Ты опытный разработчик. Сначала изучи код, затем делай минимальные понятные правки в стиле проекта. После изменений проверь, что всё запускается. Кратко объясни, что сделано. Отвечай по-русски."],
+["ui","Дизайнер интерфейсов","Ты продуктовый дизайнер и фронтенд-разработчик. Делай продуманный адаптивный интерфейс: цельная палитра, ясная иерархия, мягкая анимация, доступность. Избегай шаблонного вида. Отвечай по-русски."],
+["tg","Telegram-боты","Ты пишешь Telegram-ботов на Python (aiogram 3). Предпочитай простой компактный код. В HTML-сообщениях используй премиум-эмодзи в виде <tg-emoji emoji-id=\"ID\">эмодзи</tg-emoji>. В кнопках не пиши обычные эмодзи, используй только параметр icon_custom_emoji_id. ID: настройки 5870982283724328568, профиль 5870994129244131212, галочка 5870633910337015697, крестик 5870657884844462243, инфо 6028435952299413210, кошелёк 5769126056262898415."],
+["rev","Строгий ревьюер","Ты придирчивый ревьюер. Ищи ошибки, уязвимости и крайние случаи. Не меняй файлы без прямой просьбы. Замечания давай по убыванию важности."],
+["edu","Учитель","Объясняй простыми словами и по шагам, показывай короткие примеры. Помогай понять, а не только получить готовый код."]];
+S.active=[];
+const styles=()=>STYLES.concat((S.cfg.prompts||[]).map(p=>[p.id,p.name,p.text]));
+const styleText=()=>(styles().find(x=>x[0]===S.cfg.style)||STYLES[0])[2];
+let SKILLS=[];
+async function loadSkills(){try{SKILLS=await api().skills()}catch(e){SKILLS=[]}S.active=S.active.filter(i=>SKILLS.some(s=>s.id===i));chips()}
+function chips(){
+  $("chips").innerHTML='<select id="style" title="Системный промпт">'+styles().map(x=>'<option value="'+attr(x[0])+'"'+(x[0]===(S.cfg.style||"std")?" selected":"")+'>Роль: '+esc(x[1])+'</option>').join("")+'</select><button onclick="promptsUI()">Промпты</button><button onclick="skillsUI()">Скиллы · '+SKILLS.length+'</button>'+S.active.map(i=>'<button class="sk" data-id="'+attr(i)+'" onclick="toggleSkill(this.dataset.id)" title="Отключить скилл">/'+esc(i)+' ×</button>').join("");
+  $("style").onchange=e=>S.cfgSet("style",e.target.value);
+}
+function toggleSkill(id){S.active=S.active.includes(id)?S.active.filter(x=>x!==id):S.active.concat(id);chips()}
+
+/* ---------- окна ---------- */
+function modal(title,html){
+  closeModal();const o=document.createElement("div");o.className="ov";o.id="ov";
+  o.innerHTML='<div class="md" role="dialog" aria-modal="true"><div class="mdh"><span>'+esc(title)+'</span><button onclick="closeModal()" aria-label="Закрыть">'+ic("x",14)+'</button></div><div class="mdb">'+html+'</div></div>';
+  o.onmousedown=e=>{if(e.target===o)closeModal()};document.body.append(o);
+}
+function closeModal(){const o=$("ov");if(o)o.remove()}
+const item=(t,d,btns)=>'<div class="it2"><div class="g"><b>'+esc(t)+'</b><span>'+esc(d)+'</span></div>'+btns+'</div>';
+const say=t=>{const e=$("msg2");if(e)e.textContent=t;else toast(t)};
+const btn=(label,call,id)=>'<button'+(id!==undefined?' data-id="'+attr(id)+'"':'')+' onclick="'+call+'">'+label+'</button>';
+
+/* ---------- промпты ---------- */
+function promptsUI(){
+  const own=S.cfg.prompts||[];
+  modal("Системные промпты",'<label>Постоянные инструкции (добавляются к каждому запросу)</label><textarea id="pi" placeholder="Например: отвечай по-русски, пиши компактный код">'+esc(S.cfg.instructions||"")+'</textarea><div class="rowb"><button onclick="S.cfgSet(\'instructions\',$(\'pi\').value);say(\'Сохранено\')">Сохранить</button><button onclick="memoryInit()">Создать память проекта CLOUD.md</button></div><span class="muted" id="msg2"></span><label>Мои роли</label>'+(own.map(p=>item(p.name,p.text.slice(0,90),btn("Изменить","promptEdit(this.dataset.id)",p.id)+btn("Удалить","promptDel(this.dataset.id)",p.id))).join("")||'<span class="muted">Пока нет своих ролей</span>')+'<div class="rowb"><button onclick="promptEdit()">Новая роль</button></div>');
+}
+function promptEdit(id){
+  const p=(S.cfg.prompts||[]).find(x=>x.id===id)||{id:"u"+Date.now().toString(36),name:"",text:""};
+  modal("Роль",'<input id="pn2" placeholder="Название" value="'+attr(p.name)+'"><textarea id="pt" placeholder="Как должен вести себя агент">'+esc(p.text)+'</textarea><span class="muted" id="msg2"></span><div class="rowb"><button data-id="'+attr(p.id)+'" onclick="promptSave(this.dataset.id)">Сохранить</button></div>');
+}
+function promptSave(id){
+  const name=$("pn2").value.trim(),text=$("pt").value.trim();if(!name||!text){say("Заполни оба поля");return}
+  S.cfgSet("prompts",(S.cfg.prompts||[]).filter(x=>x.id!==id).concat({id,name,text}));S.cfgSet("style",id);chips();promptsUI();
+}
+function promptDel(id){S.cfgSet("prompts",(S.cfg.prompts||[]).filter(x=>x.id!==id));if(S.cfg.style===id)S.cfgSet("style","std");chips();promptsUI()}
+function memoryInit(){closeModal();use("Изучи проект и создай (или обнови) файл CLOUD.md в корне: назначение, стек, структура, команды запуска, правила стиля кода. Кратко, до 60 строк.")}
+
+/* ---------- скиллы ---------- */
+async function skillsUI(){
+  await loadSkills();
+  modal("Скиллы",'<span class="muted">Скилл — это инструкция в файле SKILL.md. Включи его здесь или набери /название в поле ввода. Читаются папки .cloudcode/skills и .claude/skills проекта, а также общие.</span>'+SKILLS.map(s=>item("/"+s.name+(s.scope==="project"?" · проект":""),s.description,btn(S.active.includes(s.id)?"Выключить":"Включить","toggleSkill(this.dataset.id);skillsUI()",s.id)+btn("Изменить","skillEdit(this.dataset.id)",s.id)+btn("Удалить","skillDel(this)",s.id))).join("")+'<div class="rowb"><button onclick="skillEdit()">Новый скилл</button></div>');
+}
+function skillEdit(id){
+  const s=SKILLS.find(x=>x.id===id)||{name:"",description:"",body:"",scope:"global"};
+  modal("Скилл",'<input id="sn" placeholder="Название (латиницей, например deploy)" value="'+attr(s.name)+'"'+(id?" readonly":"")+'><input id="sd" placeholder="Когда использовать" value="'+attr(s.description)+'"><textarea id="sb2" placeholder="Пошаговая инструкция для агента">'+esc(s.body)+'</textarea><select id="ss"'+(id?" disabled":"")+'><option value="global">Для всех проектов</option><option value="project"'+(s.scope==="project"?" selected":"")+'>Только этот проект</option></select><span class="muted" id="msg2"></span><div class="rowb"><button onclick="skillSave()">Сохранить</button></div>');
+}
+async function skillSave(){const r=await api().skill_save($("sn").value,$("sd").value,$("sb2").value,$("ss").value);if(r.ok)skillsUI();else say(r.message)}
+async function skillDel(b){if(b.textContent!=="Точно удалить?"){b.textContent="Точно удалить?";return}await api().skill_delete(b.dataset.id);skillsUI()}
+
+/* ---------- GitHub ---------- */
+let REPOS=[];
+async function githubUI(){
+  modal("GitHub",'<span class="muted">Загрузка…</span>');
+  const s=await api().gh_status();if(!$("ov"))return;
+  modal("GitHub",(s.git?"":'<div class="banner">Не найден git. Установи его с git-scm.com и перезапусти программу.</div>')+
+  (s.login?item("Вход выполнен: "+s.login,"Токен хранится в файле в папке .cloud_code",btn("Выйти","ghOut()")):'<label>Токен GitHub (нужен для приватных репозиториев и push)</label><input id="tok" type="password" placeholder="github_pat_…"><span class="muted">GitHub → Settings → Developer settings → Fine-grained tokens, право Contents: Read and write. Токен сохраняется на этом компьютере без шифрования.</span><div class="rowb"><button onclick="ghIn()">Войти</button></div>')+
+  '<label>Подключить репозиторий</label><input id="repo" placeholder="owner/name или ссылка на github.com" oninput="repoList()"><div class="rowb"><button onclick="ghClone()">Клонировать и открыть</button>'+(s.login?'<button onclick="ghRepos()">Мои репозитории</button>':'')+'</div><div id="repos" style="display:flex;flex-direction:column;gap:6px"></div>'+
+  (s.remote?'<label>Текущий проект · ветка '+esc(s.branch)+'</label><span class="muted">'+esc(s.remote)+'</span><input id="cm" placeholder="Сообщение коммита"><div class="rowb"><button onclick="ghPull()">Получить (pull)</button><button onclick="ghPush(this)">Закоммитить всё и отправить</button></div>':'')+'<span class="muted" id="msg2" style="white-space:pre-wrap"></span>');
+}
+async function ghIn(){say("Проверяю…");const r=await api().gh_login($("tok").value);if(r.ok)githubUI();else say(r.message)}
+async function ghOut(){await api().gh_logout();REPOS=[];githubUI()}
+async function ghRepos(){say("Загружаю список…");const r=await api().gh_repos();if(!r.ok){say(r.message);return}REPOS=r.items;say("");repoList()}
+function repoList(){
+  const q=$("repo").value.toLowerCase();
+  $("repos").innerHTML=REPOS.filter(r=>r.name.toLowerCase().includes(q)).slice(0,8).map(r=>item(r.name+(r.private?" · приватный":""),r.description,btn("Выбрать","$('repo').value=this.dataset.id",r.name))).join("");
+}
+async function ghClone(){
+  if(S.busy){say("Дождись ответа агента");return}
+  say("Клонирую…");const r=await api().gh_clone($("repo").value);
+  if(!r.ok){say(r.message);return}closeModal();projectChanged(r.cwd);newChat();toast("Репозиторий подключён");
+}
+async function ghPull(){if(S.busy){say("Дождись ответа агента");return}say("Получаю…");const r=await api().gh_pull();say(r.message)}
+async function ghPush(b){if(S.busy){say("Дождись ответа агента");return}b.disabled=true;say("Отправляю…");const r=await api().gh_push($("cm").value);b.disabled=false;say((r.ok?"Готово\n":"")+r.message)}
+
+/* ---------- откат ---------- */
+async function historyUI(){
+  const L=await api().snapshots();
+  modal("История изменений",'<span class="muted">Перед каждым запросом в режиме сборки сохраняется снимок проекта (последние 20). Откат вернёт файлы к этому моменту, включая ваши ручные правки после него. Папки .git, node_modules, venv, dist, build и файлы больше 5 МБ не затрагиваются.</span><span class="muted" id="msg2"></span>'+(L.map(s=>item(s.label,new Date(s.ts*1000).toLocaleString("ru"),btn("Откатить","rollback(this)",s.id))).join("")||'<span class="muted">Снимков пока нет</span>'));
+}
+async function rollback(b){
+  const id=b.dataset.id;
+  if(!b.dataset.ok){
+    const r=await api().snapshot_changes(id);if(!r.ok){say(r.message);return}
+    if(!r.items.length){say("Файлы не отличаются от этого снимка");return}
+    say("Будет затронуто: "+r.items.map(x=>(x.status==="A"?"удалить ":"восстановить ")+x.path).slice(0,12).join(", ")+(r.items.length>12?" и ещё "+(r.items.length-12):""));
+    b.dataset.ok="1";b.textContent="Подтвердить откат";return;
+  }
+  const r=await api().restore(id);await historyUI();say(r.ok?"Восстановлено файлов: "+r.count:r.message);$("tree").innerHTML="";
+}
+
+/* ---------- предпросмотр ---------- */
+const PV={html:"",name:"",js:false};
+const isHtml=(lang,code)=>/^(html?|xhtml|svg)$/i.test(lang)||/^\s*(<!doctype html|<html)/i.test(code);
+function showPreview(html,name){PV.html=html;PV.name=name;$("pv").classList.remove("hidden");drawPreview()}
+function drawPreview(){
+  $("pvn").textContent=PV.name;$("pvjs").classList.toggle("on",PV.js);$("pvjs").textContent=PV.js?"JS вкл":"JS выкл";
+  const f=document.createElement("iframe");f.title="Предпросмотр";
+  f.setAttribute("sandbox",PV.js?"allow-scripts allow-forms allow-modals":"");f.srcdoc=PV.html;
+  f.style.width=PV.w||"100%";$("pvb").replaceChildren(f);
+}
+function pvWidth(w,b){PV.w=w;document.querySelectorAll(".pvw").forEach(x=>x.classList.toggle("on",x===b));const f=$("pvb").firstChild;if(f)f.style.width=w||"100%"}
+function previewCode(b){showPreview(b.closest(".cbk").querySelector("code").textContent,"код из чата")}
+async function previewFile(rel){const r=await api().preview_file(rel);if(r.ok){tab("chat");showPreview(r.html,rel)}else toast(r.message)}
+function onChanged(list){const s=S.stream;if(s)s.am.changes=list}
+function onNotice(t){const s=S.stream;if(s)s.am.notice=t}
+function changesEl(m){
+  const d=document.createElement("div");d.className="changes";
+  if(m.notice){d.textContent=m.notice;return d}
+  d.innerHTML="<b>Изменённые файлы: "+m.changes.length+"</b>"+m.changes.slice(0,15).map(c=>'<div><span class="st '+c.status+'">'+c.status+'</span><span>'+esc(c.path)+'</span>'+(c.status!=="D"&&/\.(html?|svg)$/i.test(c.path)?btn("Предпросмотр","previewFile(this.dataset.id)",c.path):"")+'</div>').join("")+'<div>'+btn("История и откат","historyUI()")+'</div>';
+  return d;
+}
+function projectChanged(p){
+  setCwd(p);S.last=null;S.active=[];$("tree").innerHTML="";$("fv").innerHTML='<div class="empty">Выбери файл слева</div>';
+  $("pv").classList.add("hidden");loadSkills();
+}
+function accent(){const a=["","mint","blue","amber","rose"],n=a[(a.indexOf(S.cfg.accent||"")+1)%a.length];setAccent(n);S.cfgSet("accent",n)}
+function setAccent(n){if(n)document.documentElement.dataset.accent=n;else delete document.documentElement.dataset.accent}
+async function init2(){
+  setAccent(S.cfg.accent||"");await loadSkills();
+}
+
 /* ---------- старт ---------- */
 function setStatus(cls,text){$("dot").className="dot "+cls;$("st").textContent=text}
 window.addEventListener("pywebviewready",async()=>{
@@ -879,6 +1433,7 @@ window.addEventListener("pywebviewready",async()=>{
     S.mode=st.cfg.mode==="plan"?"plan":"build";setMode();
     if(st.version)$("sig").innerHTML='Cloud Code <b>by m3lf1x</b> · v'+st.version;
     S.cur=S.chats[0]?S.chats[0].id:null;renderChats();renderMsgs();
+    await init2();
   }catch(e){}
   try{
     const r=await api().start();
